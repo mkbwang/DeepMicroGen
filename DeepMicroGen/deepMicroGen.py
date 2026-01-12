@@ -6,16 +6,18 @@ import sys
 import re
 import itertools
 from tensorflow import keras
+import logging
 from tensorflow.keras import layers, regularizers, initializers, Model, Input
 
-tf.reset_default_graph()
+tf.keras.backend.clear_session()
 
 # SET ENV
-os.environ["CUDA_VISIBLE_DEVICES"] = "0"
-config = tf.ConfigProto()
-config.intra_op_parallelism_threads = 44
-config.inter_op_parallelism_threads = 44
-config.gpu_options.allow_growth=True
+# os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+# config = tf.ConfigProto()
+# config.intra_op_parallelism_threads = 44
+# config.inter_op_parallelism_threads = 44
+# config.gpu_options.allow_growth=True
+os.environ["KERAS_BACKEND"] = "tensorflow" 
 
 
 # load the arguments
@@ -28,7 +30,7 @@ pseudo_count = float(sys.argv[6])
 
 
 # load data, row are features (taxa) and columns are samples at different time points
-x_data = pd.read_csv(profiles_filename, index_col = 2).iloc[:, 2:] #Row: each sample, Column: Features
+x_data = pd.read_csv(profiles_filename, index_col = 0)
 cluster_num = len(x_data["cluster"].unique().tolist())
 cluster_df_list = []
 
@@ -43,10 +45,11 @@ for i in range(cluster_num) :
 
 # mask data indicating whether the metagenomics is observed (1) or missing (0) at a time point for each sample
 mask_data = pd.read_csv(mask_filename, index_col = 0) #Row: sample, Column: timepoint
-mask_data.columns = mask_data.columns.astype('int')
+# mask_data.columns = mask_data.columns.astype('int')
 num_timepoint = len(mask_data.columns)
 mask_vector = mask_data.values
 mask_vector = mask_vector.reshape(-1, num_timepoint, 1)
+mask_vector = mask_vector.astype('float32')
 
 # get all the time points
 timepoints = mask_data.columns.tolist()
@@ -57,13 +60,14 @@ for i in range(len(mask_data)) :
 # create a one hot encoding for time points
 time_df = pd.DataFrame({'month' : time_list})
 time_label_input = pd.get_dummies(time_df['month'])
+time_label_input = time_label_input.loc[:, time_list[0:num_timepoint]] # maintain original time order
 pattern = r'-?\d+(?:\.\d+)?'
 timelist = [re.findall(pattern, s) for s in time_label_input.columns]
 timelist = [[float(n) for n in sublist] for sublist in timelist]
 timelist = list(itertools.chain.from_iterable(timelist))
 time_label = time_label_input.values
 time_label = time_label.reshape(-1, num_timepoint, num_timepoint)
-
+time_label = time_label.astype('float32')
 
 del x_data["cluster"]
 x_data = x_data.T # transpose to Row: timepoint, Column: feature
@@ -129,176 +133,167 @@ dict_timedecay_b = dict_timedecay_b.T
 timeDecay_backward = dict_timedecay_b.values.reshape(-1, num_timepoint, 1)
 
 
-# Helper: Fully connected + BatchNorm
-def fc_bn(x, units, training, name):
-	x = layers.Dense(
-		units,
-		kernel_initializer=initializers.VarianceScaling(),
-		kernel_regularizer=regularizers.l2(0.01),
-		name=f"{name}_dense"
-	)(x)
-	x = layers.BatchNormalization(name=f"{name}_bn")(x, training=training)
-	return x
+def fc_bn(_x, _output, _training, _scope):
+	with tf.name_scope(_scope):
+		h1 = layers.Dense(_output, kernel_initializer=initializers.VarianceScaling(), kernel_regularizer=regularizers.l2(0.01))(_x)
+		h2 = layers.BatchNormalization()(h1, training=_training)
+		return h2
 
-# Helper: Softmax for numpy arrays
 def softmax(x):
 	e_x = np.exp(x - np.max(x))
 	return e_x / e_x.sum()
 
-# Inputs
-tf_X = Input(shape=(num_timepoint, num_feature), name="X")
-tf_Y_time = Input(shape=(num_timepoint, num_timepoint), name="Y_time")
-tf_mask = Input(shape=(num_timepoint, 1), name="mask")
-tf_timeDecay_f = Input(shape=(num_timepoint, 1), name="timeDecay_f")
-tf_timeDecay_b = Input(shape=(num_timepoint, 1), name="timeDecay_b")
-tf_X_cluster_list = [
-	Input(shape=(num_timepoint, cluster_feature_num_list[i]), name=f"X_cluster_{i}")
-	for i in range(len(cluster_df_list))
-]
-
-# CNN layer for feature extraction
-def cnn_layer(x, num_feature, name, dropout_rate):
-	x = layers.Conv1D(16, 3, padding='same', activation='leaky_relu', name=f"{name}_conv1")(x)
-	x = layers.Dropout(dropout_rate)(x)
-	x = layers.MaxPooling1D(pool_size=1, padding='same')(x)
-	x = layers.Conv1D(8, 3, padding='same', activation='leaky_relu', name=f"{name}_conv2")(x)
-	x = layers.Dropout(dropout_rate)(x)
-	x = layers.MaxPooling1D(pool_size=1, padding='same')(x)
-	return x
-
-# Generator model
-def build_generator(input_x, cluster_x, mask, timedecay_x_f, timedecay_x_b, dropout_rate):
-	# CNN feature extraction for each cluster
-	cluster_cnn_features = [
-		cnn_layer(cluster_x[i], cluster_feature_num_list[i], f"cnn_cluster_{i}", dropout_rate)
-		for i in range(len(cluster_x))
-	]
-	cluster_cnn_feature = layers.Concatenate(axis=-1)(cluster_cnn_features) if len(cluster_cnn_features) > 1 else cluster_cnn_features[0]
+# Build generator model
+def build_generator(training):
+	input_x = Input(shape=(num_timepoint, num_feature), name='input_x')
+	cluster_inputs = [Input(shape=(num_timepoint, cluster_feature_num_list[i]), name=f'cluster_{i}') for i in range(len(cluster_df_list))]
+	mask_input = Input(shape=(num_timepoint, 1), name='mask')
+	timedecay_f_input = Input(shape=(num_timepoint, 1), name='timedecay_f')
+	timedecay_b_input = Input(shape=(num_timepoint, 1), name='timedecay_b')
+	
+	# CNN layers for each cluster
+	cluster_features = []
+	for i, cluster_x in enumerate(cluster_inputs):
+		cnn_1 = layers.Conv1D(16, 3, strides=1, padding='same', activation='relu')(cluster_x)
+		cnn_1 = layers.Dropout(0.5)(cnn_1, training=training)
+		cnn_1_maxpool = layers.MaxPooling1D(pool_size=1, strides=1, padding='same')(cnn_1)
+		cnn_2 = layers.Conv1D(8, 3, strides=1, padding='same', activation='relu')(cnn_1_maxpool)
+		cnn_2 = layers.Dropout(0.5)(cnn_2, training=training)
+		cnn_2_maxpool = layers.MaxPooling1D(pool_size=1, strides=1, padding='same')(cnn_2)
+		cluster_features.append(cnn_2_maxpool)
+	
+	# Concatenate cluster features
+	cluster_cnn_feature = layers.Concatenate()(cluster_features) if len(cluster_features) > 1 else cluster_features[0]
+	
 	# Bidirectional RNN
-	rnn = layers.Bidirectional(
-		layers.SimpleRNN(10, return_sequences=True), merge_mode=None, name="bi_rnn"
-	)(cluster_cnn_feature)
-	rnn_f, rnn_b = rnn
-	output_rnn_f = layers.TimeDistributed(layers.Dense(num_feature), name="td_dense_f")(rnn_f)
-	output_rnn_b = layers.TimeDistributed(layers.Dense(num_feature), name="td_dense_b")(rnn_b)
-	difference_fb = tf.abs(output_rnn_f - output_rnn_b)
-	# Time decay
-	timedecay_f_fc = layers.LeakyReLU()(fc_bn(timedecay_x_f, 1, True, "timdecay_f_fc"))
-	timedecay_f_max = tf.maximum(tf.zeros_like(timedecay_f_fc), timedecay_f_fc)
-	lamda_f = tf.exp(-timedecay_f_max)
-	timedecay_b_fc = layers.LeakyReLU()(fc_bn(timedecay_x_b, 1, True, "timdecay_b_fc"))
-	timedecay_b_max = tf.maximum(tf.zeros_like(timedecay_b_fc), timedecay_b_fc)
-	lamda_b = tf.exp(-timedecay_b_max)
-	# Imputation
-	x_estimated = lamda_f * output_rnn_f + lamda_b * output_rnn_b
-	x_real_mask = input_x * mask
-	x_estimated_mask = x_estimated * (1 - mask)
-	x_imputed = x_real_mask + x_estimated_mask
-	return x_estimated, x_imputed, x_real_mask, x_estimated_mask, difference_fb
+	bi_rnn = layers.Bidirectional(layers.SimpleRNN(10, return_sequences=True), merge_mode=None)(cluster_cnn_feature)
+	output_rnn_f = layers.TimeDistributed(layers.Dense(num_feature))(bi_rnn[0])
+	output_rnn_b = layers.TimeDistributed(layers.Dense(num_feature))(bi_rnn[1])
+	difference_fb = layers.Lambda(lambda x: tf.abs(x[0] - x[1]))([output_rnn_f, output_rnn_b])
+	
+	# Time decay forward
+	timedecay_f_fc = layers.Dense(1, activation='relu')(timedecay_f_input)
+	timedecay_f_fc = layers.Lambda(lambda x: tf.maximum(tf.zeros_like(x), -1 * x))(timedecay_f_fc)
+	lamda_f = layers.Lambda(lambda x: tf.exp(x))(timedecay_f_fc)
+	
+	# Time decay backward
+	timedecay_b_fc = layers.Dense(1, activation='relu')(timedecay_b_input)
+	timedecay_b_fc = layers.Lambda(lambda x: tf.maximum(tf.zeros_like(x), -1 * x))(timedecay_b_fc)
+	lamda_b = layers.Lambda(lambda x: tf.exp(x))(timedecay_b_fc)
+	
+	# Combine outputs
+	x_estimated = layers.Lambda(lambda x: x[0] * x[1] + x[2] * x[3])([lamda_f, output_rnn_f, lamda_b, output_rnn_b])
+	x_real_mask = layers.Lambda(lambda x: x[0] * x[1])([input_x, mask_input])
+	x_estimated_mask = layers.Lambda(lambda x: x[0] * (1 - x[1]))([x_estimated, mask_input])
+	x_imputed = layers.Add()([x_real_mask, x_estimated_mask])
+	
+	return Model(inputs=[input_x] + cluster_inputs + [mask_input, timedecay_f_input, timedecay_b_input], 
+				 outputs=[x_estimated, x_imputed, x_real_mask, x_estimated_mask, difference_fb])
 
-# Discriminator model
-def build_discriminator(X):
-	lstm = layers.LSTM(10, return_sequences=True, name="lstm")(X)
-	sm_out = layers.Softmax(name="softmax_label")(fc_bn(lstm, num_timepoint, True, "logits_label"))
-	output_lstm2 = layers.TimeDistributed(layers.Dense(2), name="td_dense2")(lstm)
-	logits = fc_bn(output_lstm2, 1, True, "logits")
-	predicted_value = layers.Activation('sigmoid', name="sigmoid")(logits)
-	return predicted_value, logits, sm_out
+def build_discriminator():
+	X_input = Input(shape=(num_timepoint, num_feature), name='discriminator_input')
+	lstm = layers.LSTM(10, return_sequences=True)(X_input)
+	sm_out = layers.Softmax()(fc_bn(lstm, num_timepoint, False, 'logits_label'))
+	output_lstm2 = layers.TimeDistributed(layers.Dense(2))(lstm)
+	logits = fc_bn(output_lstm2, 1, False, 'logits')
+	predicted_value = layers.Activation('sigmoid')(logits)
+	return Model(inputs=X_input, outputs=[predicted_value, logits, sm_out])
 
 # Build models
-x_estimated, x_imputed, x_real_mask, x_estimated_mask, difference_fb = build_generator(
-	tf_X, tf_X_cluster_list, tf_mask, tf_timeDecay_f, tf_timeDecay_b, dropout_rate_input
-)
-D_real_pred, D_real_logits, D_real_logits_label = build_discriminator(x_real_mask)
-D_fake_pred, D_fake_logits, D_fake_logits_label = build_discriminator(x_estimated_mask)
+generator = build_generator(training=True)
+discriminator = build_discriminator()
 
-# Losses
-bce = keras.losses.BinaryCrossentropy(from_logits=True)
-d_real_loss = bce(tf.ones_like(D_real_logits), D_real_logits)
-d_fake_loss = bce(tf.zeros_like(D_fake_logits), D_fake_logits)
-disc_loss = d_real_loss + d_fake_loss
-time_class_loss = tf.reduce_mean(-tf.reduce_sum(tf_Y_time * tf.math.log(D_real_logits_label + 1e-10), axis=1))
-d_loss = disc_loss + time_class_loss
+# Optimizers
+optimizer_d = keras.optimizers.Adam(learning_rate=learning_rate_input)
+optimizer_g = keras.optimizers.Adam(learning_rate=learning_rate_input)
 
-gen_loss = bce(tf.ones_like(D_fake_logits), D_fake_logits)
-masked_reconstruction_loss = tf.reduce_mean(tf.abs(x_real_mask - x_estimated * tf_mask))
-consistency_loss = tf.reduce_mean(difference_fb)
-g_loss = gen_loss + masked_reconstruction_loss + consistency_loss
+# Training variables
+num_discriminator_epoch = 5
+num_generator_epoch = 1
+num_epoch = epochs_input
+min_loss = 100
+keep_rate = dropout_rate_input
+stop_count = 0
 
-# Keras Model for training
-class DeepMicroGenTrainer(keras.Model):
-	def __init__(self, **kwargs):
-		super().__init__(**kwargs)
-		# All layers are defined in build_generator/build_discriminator
+# Prepare input data
+gen_inputs = [x] + cluster_df_list + [mask_vector, timeDecay_forward, timeDecay_backward]
+imp_inputs = [x] + cluster_df_list + [mask_vector, timeDecay_forward, timeDecay_backward]
 
-	def train_step(self, data):
-		# Unpack data
-		x, y_time, mask, tdf, tdb, *x_clusters = data
-		with tf.GradientTape(persistent=True) as tape:
-			# Generator forward
-			x_est, x_imp, x_real_m, x_est_m, diff_fb = build_generator(
-				x, x_clusters, mask, tdf, tdb, dropout_rate_input
-			)
-			# Discriminator forward
-			D_real_pred, D_real_logits, D_real_logits_label = build_discriminator(x_real_m)
-			D_fake_pred, D_fake_logits, D_fake_logits_label = build_discriminator(x_est_m)
-			# Losses
-			d_real_loss = bce(tf.ones_like(D_real_logits), D_real_logits)
-			d_fake_loss = bce(tf.zeros_like(D_fake_logits), D_fake_logits)
-			disc_loss = d_real_loss + d_fake_loss
-			time_class_loss = tf.reduce_mean(-tf.reduce_sum(y_time * tf.math.log(D_real_logits_label + 1e-10), axis=1))
-			d_loss = disc_loss + time_class_loss
-			gen_loss = bce(tf.ones_like(D_fake_logits), D_fake_logits)
-			masked_reconstruction_loss = tf.reduce_mean(tf.abs(x_real_m - x_est * mask))
-			consistency_loss = tf.reduce_mean(diff_fb)
-			g_loss = gen_loss + masked_reconstruction_loss + consistency_loss
-		# Gradients
-		d_vars = self.trainable_variables
-		g_vars = self.trainable_variables
-		d_grads = tape.gradient(d_loss, d_vars)
-		g_grads = tape.gradient(g_loss, g_vars)
-		self.optimizer.apply_gradients(zip(d_grads, d_vars))
-		self.optimizer.apply_gradients(zip(g_grads, g_vars))
-		return {"d_loss": d_loss, "g_loss": g_loss}
+@tf.function
+def train_discriminator(imputed_data, real_mask, estimated_mask, y_time):
+	with tf.GradientTape() as tape:
+		d_real_pred, d_real_logits, d_real_logits_label = discriminator(real_mask, training=True)
+		d_fake_pred, d_fake_logits, d_fake_logits_label = discriminator(estimated_mask, training=True)
+		d_real_loss = tf.reduce_mean(tf.nn.sigmoid_cross_entropy_with_logits(labels=tf.ones_like(d_real_logits), logits=d_real_logits))
+		d_fake_loss = tf.reduce_mean(tf.nn.sigmoid_cross_entropy_with_logits(labels=tf.zeros_like(d_fake_logits), logits=d_fake_logits))
+		time_class_loss = tf.reduce_mean(-tf.reduce_sum(y_time * tf.math.log(d_real_logits_label + 1e-10), axis=1))
+		d_loss = d_real_loss + d_fake_loss + time_class_loss
+	d_grads = tape.gradient(d_loss, discriminator.trainable_variables)
+	optimizer_d.apply_gradients(zip(d_grads, discriminator.trainable_variables))
+	return d_loss
 
-# Prepare data for training
-inputs = [x, time_label, mask_vector, timeDecay_forward, timeDecay_backward] + cluster_df_list
+@tf.function
+def train_generator(x_data, real_mask, y_time):
+	with tf.GradientTape() as tape:
+		x_estimated, x_imputed, x_real_mask, x_estimated_mask, difference_fb = generator(x_data, training=True)
+		d_fake_pred, d_fake_logits, _ = discriminator(x_estimated_mask, training=True)
+		gen_loss = tf.reduce_mean(tf.nn.sigmoid_cross_entropy_with_logits(labels=tf.ones_like(d_fake_logits), logits=d_fake_logits))
+		masked_reconstruction_loss = tf.reduce_mean(tf.abs(x_real_mask - x_estimated * real_mask))
+		consistency_loss = tf.reduce_mean(difference_fb)
+		g_loss = gen_loss + masked_reconstruction_loss + consistency_loss
+	g_grads = tape.gradient(g_loss, generator.trainable_variables)
+	optimizer_g.apply_gradients(zip(g_grads, generator.trainable_variables))
+	return g_loss, masked_reconstruction_loss, consistency_loss
 
-# Model instantiation and training
-trainer = DeepMicroGenTrainer()
-trainer.compile(optimizer=keras.optimizers.Adam(learning_rate=learning_rate_input))
-trainer.fit(inputs, epochs=epochs_input, batch_size=num_samples)
+# Training loop
+for i in range(10):
+	x_estimated, x_imputed, x_real_mask, x_estimated_mask, difference_fb = generator(gen_inputs, training=True)
 
-# Imputation and post-processing
-imputed_dataset = trainer.predict(inputs)
-imputed_dataset_reshape = imputed_dataset.reshape(-1, num_feature)
+for epoch in range(num_epoch):
+	for _ in range(num_discriminator_epoch):
+		x_estimated, imputed_dataset, x_real_mask, x_estimated_mask, _ = generator(imp_inputs, training=False)
+		d_loss = train_discriminator(imputed_dataset, x_real_mask, x_estimated_mask, time_label)
+	
+	for _ in range(num_generator_epoch):
+		x_estimated, imputed_dataset, x_real_mask, x_estimated_mask, difference_fb = generator(gen_inputs, training=False)
+		g_loss, r_loss, c_loss = train_generator(gen_inputs, mask_vector, time_label)
+	
+	if epoch % 10 == 0:
+		print(f'Epoch: {epoch}, g_loss: {g_loss:.6f}, r_loss: {r_loss:.6f}, c_loss: {c_loss:.6f}, d_loss: {d_loss:.6f}')
+		if min_loss > r_loss:
+			min_loss = r_loss
+			stop_count = 0
+			final_imputed_dataset = imputed_dataset.numpy()
+	
+	stop_count += 1
+	if stop_count == 1000:
+		break
+
+# Save results
+imputed_dataset_reshape = final_imputed_dataset.reshape(-1, num_feature)
 imputed_dataset_reshape_df = pd.DataFrame(imputed_dataset_reshape)
 imputed_dataset_reshape_df.columns = x_data.columns
 imputed_dataset_reshape_df.index = x_data.index
 imputed_dataset_reshape_df = imputed_dataset_reshape_df.T
 imputed_dataset_reshape_df.to_csv("imputed_dataset_from_DeepMicroGen_clr.csv", mode="w", index=True)
-imputed_dataset_reshape_df_scaled = softmax(imputed_dataset_reshape_df)
+
+## what is happening below?
+imputed_dataset_reshape_df_scaled = softmax(imputed_dataset_reshape_df.values)
+imputed_dataset_reshape_df_scaled = pd.DataFrame(imputed_dataset_reshape_df_scaled, columns=imputed_dataset_reshape_df.columns, index=imputed_dataset_reshape_df.index)
+
 sample_list = imputed_dataset_reshape_df_scaled.columns
 for sample in sample_list:
 	for j in range(len(imputed_dataset_reshape_df_scaled)):
-		if imputed_dataset_reshape_df_scaled[sample][j] < pseudo_count:
-			imputed_dataset_reshape_df_scaled[sample][j] = 0
+		if imputed_dataset_reshape_df_scaled.iloc[j][sample] < pseudo_count:
+			imputed_dataset_reshape_df_scaled.iloc[j][sample] = 0
+
 for sample in sample_list:
 	tmp_diff = 1 - imputed_dataset_reshape_df_scaled[sample].sum()
 	tmp_sample = imputed_dataset_reshape_df_scaled[sample]
 	non_zero_count = len(tmp_sample[tmp_sample != 0.0])
 	add_pseudo = tmp_diff / non_zero_count
 	for j in range(len(tmp_sample)):
-		if imputed_dataset_reshape_df_scaled[sample][j] != 0.0:
-			imputed_dataset_reshape_df_scaled[sample][j] += add_pseudo
-imputed_dataset_reshape_df_scaled.index = imputed_dataset_reshape_df.index
-imputed_dataset_reshape_df_scaled.to_csv("imputed_dataset_from_DeepMicroGen_scaled.csv", mode="w", index=True)
+		if imputed_dataset_reshape_df_scaled.iloc[j][sample] != 0.0:
+			imputed_dataset_reshape_df_scaled.iloc[j][sample] += add_pseudo
 
-# --- Explanation ---
-# - All layers use Keras for modularity and simplicity.
-# - CNN layers extract local features from each cluster.
-# - Bidirectional RNN captures temporal dependencies in both directions.
-# - Time decay layers model the effect of time gaps.
-# - Discriminator uses LSTM to distinguish real/imputed data and classify timepoints.
-# - Training uses a custom Keras Model for alternating generator/discriminator updates.
-# - Data is imputed and post-processed as in the original code.
+imputed_dataset_reshape_df_scaled.to_csv("imputed_dataset_from_DeepMicroGen_scaled.csv", mode="w", index=True)

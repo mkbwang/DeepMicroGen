@@ -1,26 +1,21 @@
 import pandas as pd 
 import numpy as np 
-from skbio.stats. composition import clr
+from skbio.stats.composition import clr
 import sys
 
 filename = sys.argv[1]
-data = pd.read_csv(filename, index_col = 0)
-data.reset_index(inplace = True, drop = False)
+data = pd.read_csv(filename, index_col=0)
+data.reset_index(inplace=True, drop=False)
 
 sample_list = data.columns.tolist()
 sample_list.pop(0)
 
-tmp_min = 100
-for sample in sample_list :
-	for i in range(len(data)) :
-		if (tmp_min > data[sample][i]) and (data[sample][i] != 0.0) :
-			tmp_min = data[sample][i] 
-	pseudo_count = tmp_min/2 
+# Find the minimum non-zero value across all samples
+tmp_min = data[sample_list][data[sample_list] != 0].min().min()
+pseudo_count = tmp_min / 2
 
-for sample in sample_list :
-	for i in range(len(data)) :
-		if (data[sample][i] == 0.0) :
-			data[sample][i] += pseudo_count
+# Replace zeros with the pseudocount
+data[sample_list] = data[sample_list].replace(0.0, pseudo_count)
 
 data.set_index(data.columns[0], inplace = True)
 data = data.T 
